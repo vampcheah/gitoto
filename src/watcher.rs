@@ -437,7 +437,7 @@ mod tests {
                     .strip_prefix(&tmp)
                     .unwrap()
                     .to_string_lossy()
-                    .into_owned()
+                    .replace('\\', "/")
             })
             .collect();
 

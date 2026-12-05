@@ -5,7 +5,6 @@ edition = "2024"
 description = "Multi-repo Git source control panel TUI"
 license = "MIT"
 repository = "https://github.com/francischeah/gitoto"
-homepage = "https://github.com/francischeah/gitoto"
 readme = "README.md"
 keywords = ["git", "tui", "dashboard", "multi-repo", "terminal"]
 categories = ["command-line-utilities", "development-tools"]
