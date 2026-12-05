@@ -97,11 +97,19 @@ impl SingleLineInput {
                 }
                 false
             }
-            KeyCode::Home | KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Home => {
                 self.cursor = 0;
                 false
             }
-            KeyCode::End | KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.cursor = 0;
+                false
+            }
+            KeyCode::End => {
+                self.cursor = self.value.len();
+                false
+            }
+            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.cursor = self.value.len();
                 false
             }
@@ -160,5 +168,23 @@ impl SingleLineInput {
                 .block(panel::bordered_block(title.to_string(), Color::Cyan)),
             input_area,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_home_and_end_keys_without_ctrl() {
+        let mut input = SingleLineInput::new();
+        input.set("hello".to_string());
+        assert_eq!(input.cursor, 5);
+
+        input.handle_edit_key_event(KeyEvent::from(KeyCode::Home));
+        assert_eq!(input.cursor, 0);
+
+        input.handle_edit_key_event(KeyEvent::from(KeyCode::End));
+        assert_eq!(input.cursor, 5);
     }
 }

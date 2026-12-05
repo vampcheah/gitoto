@@ -148,7 +148,12 @@ pub(super) fn copy_to_clipboard(text: &str) {
     use std::io::Write;
 
     let encoded = base64_encode(text.as_bytes());
-    let _ = write!(std::io::stdout(), "\x1b]52;c;{}\x1b\\", encoded);
+    let sequence = if std::env::var_os("TMUX").is_some() {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{encoded}\x1b\\")
+    };
+    let _ = write!(std::io::stdout(), "{sequence}");
     let _ = std::io::stdout().flush();
 }
 

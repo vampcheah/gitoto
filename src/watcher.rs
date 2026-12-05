@@ -2,7 +2,8 @@ use notify_debouncer_full::{
     DebounceEventResult, Debouncer, NoCache, new_debouncer_opt,
     notify::{Config, RecommendedWatcher, RecursiveMode},
 };
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
@@ -12,6 +13,13 @@ use crate::event::Event;
 
 pub(crate) struct RepoWatcher {
     _debouncer: Arc<Mutex<Debouncer<RecommendedWatcher, NoCache>>>,
+    router_task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RepoWatcher {
+    fn drop(&mut self) {
+        self.router_task.abort();
+    }
 }
 
 impl RepoWatcher {
@@ -21,26 +29,58 @@ impl RepoWatcher {
         event_tx: UnboundedSender<Event>,
         watch_exclude_dirs: &[String],
     ) -> color_eyre::Result<Self> {
-        let owned_paths: Vec<PathBuf> = repo_paths.to_vec();
+        let mut owned_paths: Vec<PathBuf> = repo_paths.to_vec();
+        // Match nested repos by longest prefix first.
+        owned_paths.sort_by_key(|p| std::cmp::Reverse(p.as_os_str().len()));
 
         // Bridge channel: notify callback (OS thread) -> tokio task
         let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<PathBuf>>();
 
-        // Spawn tokio task to route changed paths to repo paths.
-        // Filters out .git/ internals to prevent feedback loops (git2 reads
-        // trigger watcher events which would re-trigger git2 queries).
+        let config = Config::default().with_poll_interval(Duration::from_secs(2));
+
+        let debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
+            Duration::from_millis(debounce_ms),
+            None,
+            move |result: DebounceEventResult| {
+                if let Ok(events) = result {
+                    let paths: Vec<PathBuf> =
+                        events.into_iter().flat_map(|e| e.event.paths).collect();
+                    if !paths.is_empty() {
+                        let _ = bridge_tx.send(paths);
+                    }
+                }
+            },
+            NoCache,
+            config,
+        )?;
+
+        let debouncer = Arc::new(Mutex::new(debouncer));
+        let watched_dirs = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+
+        // Spawn tokio task to route changed paths to repo paths and register
+        // watches for newly created subdirectories at runtime.
         let paths_for_routing = owned_paths.clone();
         let excludes: Vec<String> = watch_exclude_dirs.to_vec();
-        tokio::spawn(async move {
+        let dynamic_debouncer = Arc::clone(&debouncer);
+        let dynamic_watched = Arc::clone(&watched_dirs);
+        let router_task = tokio::spawn(async move {
             while let Some(changed_paths) = bridge_rx.recv().await {
-                let mut affected_repos: std::collections::HashSet<PathBuf> =
-                    std::collections::HashSet::new();
+                let mut affected_repos: HashSet<PathBuf> = HashSet::new();
 
                 for changed_path in &changed_paths {
-                    // Skip events from excluded directories (node_modules, target, etc.)
-                    // or noisy temporary files.
                     if contains_excluded_component(changed_path, &excludes) {
                         continue;
+                    }
+
+                    // Dynamically watch newly created subdirectories inside watched repos
+                    // so NonRecursive watches don't miss changes inside new folders.
+                    if changed_path.is_dir() && should_watch_dir(changed_path, &excludes) {
+                        register_dir_tree(
+                            changed_path,
+                            &excludes,
+                            &dynamic_debouncer,
+                            &dynamic_watched,
+                        );
                     }
 
                     // Allow key .git/ files that change on commit/pull/checkout,
@@ -63,61 +103,17 @@ impl RepoWatcher {
             }
         });
 
-        let config = Config::default().with_poll_interval(Duration::from_secs(2));
-
-        let debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(
-            Duration::from_millis(debounce_ms),
-            None,
-            move |result: DebounceEventResult| {
-                if let Ok(events) = result {
-                    let paths: Vec<PathBuf> =
-                        events.into_iter().flat_map(|e| e.event.paths).collect();
-                    if !paths.is_empty() {
-                        let _ = bridge_tx.send(paths);
-                    }
-                }
-            },
-            NoCache,
-            config,
-        )?;
-
         // Watch each repo subtree, pruning excluded dirs at the OS-watch level.
-        // RecursiveMode::Recursive installs an inotify watch on EVERY subdir --
-        // including node_modules/target/.git/objects -- which exhausts
-        // fs.inotify.max_user_watches. The event-level filters below can't stop
-        // that; only declining to watch the dir can. So walk manually and watch
-        // each surviving dir NonRecursive.
-        // Register watches on a background thread: walking every repo subtree
-        // and installing tens of thousands of inotify watches can take tens of
-        // seconds, and doing it inline blocks the first frame. The local status
-        // poll covers changes until registration catches up.
-        let debouncer = Arc::new(Mutex::new(debouncer));
         let watch_excludes: Vec<String> = watch_exclude_dirs.to_vec();
         let walker = Arc::clone(&debouncer);
+        let initial_watched = Arc::clone(&watched_dirs);
         std::thread::spawn(move || {
             let mut watched = 0usize;
             for root in &owned_paths {
                 if !root.exists() {
                     continue;
                 }
-                for entry in WalkDir::new(root)
-                    .into_iter()
-                    .filter_entry(|e| keep_dir(e, &watch_excludes))
-                    .flatten()
-                {
-                    if !entry.file_type().is_dir() {
-                        continue;
-                    }
-                    let result = walker
-                        .lock()
-                        .expect("watcher mutex poisoned")
-                        .watch(entry.path(), RecursiveMode::NonRecursive);
-                    if let Err(e) = result {
-                        tracing::warn!("Failed to watch {}: {}", entry.path().display(), e);
-                    } else {
-                        watched += 1;
-                    }
-                }
+                watched += register_dir_tree(root, &watch_excludes, &walker, &initial_watched);
             }
             tracing::info!(
                 "Watching {} dirs across {} repos",
@@ -128,8 +124,59 @@ impl RepoWatcher {
 
         Ok(Self {
             _debouncer: debouncer,
+            router_task,
         })
     }
+}
+
+fn register_dir_tree(
+    root: &Path,
+    watch_excludes: &[String],
+    debouncer: &Arc<Mutex<Debouncer<RecommendedWatcher, NoCache>>>,
+    watched_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
+) -> usize {
+    let mut watched = 0usize;
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| keep_dir(e, watch_excludes))
+        .flatten()
+    {
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let dir_path = entry.path().to_path_buf();
+        let already_watched = watched_dirs
+            .lock()
+            .map(|set| set.contains(&dir_path))
+            .unwrap_or(false);
+        if already_watched {
+            continue;
+        }
+        let Ok(mut guard) = debouncer.lock() else {
+            break;
+        };
+        let result = guard.watch(&dir_path, RecursiveMode::NonRecursive);
+        drop(guard);
+        if let Err(e) = result {
+            tracing::warn!("Failed to watch {}: {}", dir_path.display(), e);
+        } else {
+            if let Ok(mut set) = watched_dirs.lock() {
+                set.insert(dir_path);
+            }
+            watched += 1;
+        }
+    }
+    watched
+}
+
+fn should_watch_dir(path: &Path, exclude_patterns: &[String]) -> bool {
+    if contains_excluded_component(path, exclude_patterns) {
+        return false;
+    }
+    if is_git_path(path) {
+        return path.file_name().is_some_and(|name| name == ".git") || is_git_refs_path(path);
+    }
+    true
 }
 
 /// Matches a glob pattern against a target string.
@@ -179,7 +226,7 @@ fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
     p_idx == pattern.len()
 }
 
-/// Checks if a file is a noisy temporary file or lock file that should never trigger rescans.
+/// Checks if a file is a noisy temporary file or transient lock file that should never trigger rescans.
 fn is_noisy_temp_file(path: &std::path::Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -189,7 +236,9 @@ fn is_noisy_temp_file(path: &std::path::Path) -> bool {
         || name.ends_with(".swp")
         || name.ends_with(".swo")
         || name.ends_with('~')
-        || name.ends_with(".lock")
+        || name.ends_with(".lck")
+        || (name.starts_with('.') && name.ends_with(".lock"))
+        || name.starts_with(".#")
         || name.ends_with(".bak")
         || name == "4913"
         || name == ".DS_Store"
@@ -247,8 +296,7 @@ fn keep_dir(entry: &walkdir::DirEntry, exclude_patterns: &[String]) -> bool {
     // objects, hooks, logs, lfs, modules etc. are noisy and large.
     // The .git top level itself is kept (HEAD, MERGE_HEAD, packed-refs live there).
     if entry.path().components().any(|c| c.as_os_str() == ".git") {
-        let path_str = entry.path().to_string_lossy();
-        return name == ".git" || path_str.contains(".git/refs");
+        return name == ".git" || is_git_refs_path(entry.path());
     }
     true
 }
@@ -256,6 +304,21 @@ fn keep_dir(entry: &walkdir::DirEntry, exclude_patterns: &[String]) -> bool {
 fn is_git_path(path: &std::path::Path) -> bool {
     path.components()
         .any(|component| component.as_os_str() == ".git")
+}
+
+/// Cross-platform check for paths at or under `<repo>/.git/refs`.
+fn is_git_refs_path(path: &std::path::Path) -> bool {
+    let mut saw_git = false;
+    for component in path.components() {
+        let s = component.as_os_str();
+        if saw_git {
+            return s == "refs";
+        }
+        if s == ".git" {
+            saw_git = true;
+        }
+    }
+    false
 }
 
 /// Meaningful git metadata changes that should trigger a repo status refresh.
@@ -266,10 +329,13 @@ fn is_meaningful_git_event(path: &std::path::Path) -> bool {
         .file_name()
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
+    if name.ends_with(".lock") {
+        return false;
+    }
     matches!(
         name.as_ref(),
         "HEAD" | "MERGE_HEAD" | "REBASE_HEAD" | "COMMIT_EDITMSG" | "packed-refs"
-    ) || path.to_string_lossy().contains(".git/refs/")
+    ) || is_git_refs_path(path)
 }
 
 #[cfg(test)]
@@ -291,7 +357,11 @@ mod tests {
 
     #[test]
     fn test_contains_excluded_component() {
-        let excludes = vec!["node_modules".to_string(), "target".to_string(), "*.log".to_string()];
+        let excludes = vec![
+            "node_modules".to_string(),
+            "target".to_string(),
+            "*.log".to_string(),
+        ];
         assert!(contains_excluded_component(
             std::path::Path::new("my-project/node_modules/package.json"),
             &excludes
@@ -312,16 +382,34 @@ mod tests {
             std::path::Path::new("my-project/src/main.rs"),
             &excludes
         ));
+        assert!(!contains_excluded_component(
+            std::path::Path::new("my-project/Cargo.lock"),
+            &excludes
+        ));
+        assert!(contains_excluded_component(
+            std::path::Path::new("my-project/.editor.lock"),
+            &excludes
+        ));
     }
 
     #[test]
     fn test_git_index_does_not_trigger_event() {
         // Essential to prevent feedback loops with git status
-        assert!(!is_meaningful_git_event(std::path::Path::new("/repo/.git/index")));
-        assert!(!is_meaningful_git_event(std::path::Path::new("/repo/.git/index.lock")));
-        assert!(is_meaningful_git_event(std::path::Path::new("/repo/.git/HEAD")));
-        assert!(is_meaningful_git_event(std::path::Path::new("/repo/.git/refs/heads/main")));
-        assert!(is_meaningful_git_event(std::path::Path::new("/repo/.git/refs/heads/feature/one")));
+        assert!(!is_meaningful_git_event(std::path::Path::new(
+            "/repo/.git/index"
+        )));
+        assert!(!is_meaningful_git_event(std::path::Path::new(
+            "/repo/.git/index.lock"
+        )));
+        assert!(is_meaningful_git_event(std::path::Path::new(
+            "/repo/.git/HEAD"
+        )));
+        assert!(is_meaningful_git_event(std::path::Path::new(
+            "/repo/.git/refs/heads/main"
+        )));
+        assert!(is_meaningful_git_event(std::path::Path::new(
+            "/repo/.git/refs/heads/feature/one"
+        )));
     }
 
     #[test]

@@ -324,6 +324,11 @@ impl App {
                 Ok(true)
             }
             Action::RefreshRepo(id) => {
+                if let Some(aw) = self.active_worktree.clone()
+                    && aw.repo_id == *id
+                {
+                    self.spawn_worktree_status_query(aw);
+                }
                 if self.pending_status.contains(id) {
                     self.dirty_repos.insert(id.clone());
                     tracing::debug!("skipping repo {}: already in-flight (marked dirty)", id);

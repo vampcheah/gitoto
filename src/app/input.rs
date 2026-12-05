@@ -99,7 +99,12 @@ impl App {
             return Ok(());
         }
 
-        if matches!(key.code, KeyCode::Char('h') | KeyCode::Char('?')) {
+        let h_handled_by_panel = key.code == KeyCode::Char('h')
+            && ((self.focus == FocusPanel::Changes && self.file_list.viewing_diff())
+                || self.focus == FocusPanel::Graph);
+        if matches!(key.code, KeyCode::Char('?'))
+            || (key.code == KeyCode::Char('h') && !h_handled_by_panel)
+        {
             self.show_help = true;
             self.help_page = 0;
             return Ok(());
@@ -119,6 +124,10 @@ impl App {
             KeyCode::Char('q') => {
                 if self.focus == FocusPanel::Changes && self.file_list.viewing_diff() {
                     self.file_list.handle_key_event(key)?;
+                    return Ok(());
+                }
+                if self.focus == FocusPanel::Graph && self.git_graph.has_detail() {
+                    self.git_graph.handle_key_event(key)?;
                     return Ok(());
                 }
                 self.action_tx.send(Action::Quit)?;
@@ -201,6 +210,7 @@ impl App {
                 };
                 if let Some(text) = text {
                     copy_to_clipboard(&text);
+                    self.set_success_message("Copied to clipboard");
                 }
             }
             _ => match self.focus {
@@ -222,6 +232,28 @@ impl App {
     }
 
     pub(super) fn handle_mouse_event(&mut self, mouse: MouseEvent) -> Result<()> {
+        if self.notice_dialog.visible {
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+                self.notice_dialog.hide();
+            }
+            return Ok(());
+        }
+
+        if self.confirm_dialog.visible {
+            let action = self.confirm_dialog.handle_mouse_event(mouse)?;
+            self.send_optional_action(action)?;
+            return Ok(());
+        }
+
+        if self.path_input.visible
+            || self.commit_input.visible
+            || self.github_repo_input.visible
+            || self.show_help
+            || self.show_operation_log
+        {
+            return Ok(());
+        }
+
         if self.context_menu.visible {
             if let Some(action) = self.context_menu.handle_mouse_event(mouse)? {
                 self.action_tx.send(action)?;
@@ -232,7 +264,6 @@ impl App {
         }
 
         let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
-        const GRAB_ZONE: u16 = 2;
 
         if self.repo_area.width > 0 {
             let border1 = self.repo_area.y + self.repo_area.height;
@@ -241,28 +272,40 @@ impl App {
             let total = self.repo_area.height + self.changes_area.height + self.graph_area.height;
             let origin = self.repo_area.y;
 
+            let on_border1 = mouse_pos == border1 || mouse_pos.saturating_add(1) == border1;
+            let on_border2 = mouse_pos == border2 || mouse_pos.saturating_add(1) == border2;
+
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
-                    let d1 = mouse_pos.abs_diff(border1);
-                    let d2 = mouse_pos.abs_diff(border2);
-                    if d1 <= GRAB_ZONE && (d1 <= d2 || d2 > GRAB_ZONE) {
+                    if on_border1 {
                         self.dragging_border = Some(0);
-                    } else if d2 <= GRAB_ZONE {
+                        return Ok(());
+                    } else if on_border2 {
                         self.dragging_border = Some(1);
+                        return Ok(());
                     } else {
                         self.dragging_border = None;
                     }
                 }
                 MouseEventKind::Drag(MouseButton::Left) if self.dragging_border.is_some() => {
+                    if total < 9 {
+                        return Ok(());
+                    }
                     let rel = mouse_pos.saturating_sub(origin) as f64 / total as f64;
                     let min_f = 3.0 / total as f64;
                     match self.dragging_border {
                         Some(0) => {
-                            self.border_frac[0] = rel.clamp(min_f, self.border_frac[1] - min_f);
+                            let hi = self.border_frac[1] - min_f;
+                            if min_f <= hi {
+                                self.border_frac[0] = rel.clamp(min_f, hi);
+                            }
                         }
                         Some(1) => {
-                            self.border_frac[1] =
-                                rel.clamp(self.border_frac[0] + min_f, 1.0 - min_f);
+                            let lo = self.border_frac[0] + min_f;
+                            let hi = 1.0 - min_f;
+                            if lo <= hi {
+                                self.border_frac[1] = rel.clamp(lo, hi);
+                            }
                         }
                         _ => {}
                     }

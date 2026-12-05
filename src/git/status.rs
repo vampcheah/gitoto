@@ -46,6 +46,7 @@ pub(crate) enum UntrackedMode {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FileEntry {
     pub path: PathBuf,
+    pub old_path: Option<PathBuf>,
     pub status: FileStatus,
     pub is_submodule: bool,
     pub submodule_state: Option<SubmoduleState>,
@@ -269,9 +270,27 @@ fn collect_file_statuses(
         .statuses(Some(opts))?
         .iter()
         .filter_map(|entry| {
+            let status = FileStatus::from_git_status(entry.status())?;
+            let (path, old_path) = if status == FileStatus::Renamed {
+                let delta = entry.head_to_index().or_else(|| entry.index_to_workdir());
+                let new_p = delta
+                    .as_ref()
+                    .and_then(|d| d.new_file().path())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(entry.path().unwrap_or("")));
+                let old_p = delta
+                    .as_ref()
+                    .and_then(|d| d.old_file().path())
+                    .map(PathBuf::from)
+                    .filter(|p| *p != new_p);
+                (new_p, old_p)
+            } else {
+                (PathBuf::from(entry.path().unwrap_or("")), None)
+            };
             Some(FileEntry {
-                path: PathBuf::from(entry.path().unwrap_or("")),
-                status: FileStatus::from_git_status(entry.status())?,
+                path,
+                old_path,
+                status,
                 is_submodule: false,
                 submodule_state: None,
             })
@@ -319,6 +338,7 @@ fn mark_submodule_file(files: &mut Vec<FileEntry>, sub_path: PathBuf, state: Sub
     } else {
         files.push(FileEntry {
             path: sub_path,
+            old_path: None,
             status: FileStatus::Modified,
             is_submodule: true,
             submodule_state: Some(state),
@@ -799,5 +819,29 @@ mod tests {
         // Now repo should be dirty
         let status = query_status(tmp.path(), false).unwrap();
         assert!(status.is_dirty);
+
+        // Reverting the dirty submodule should restore clean state
+        crate::git::revert_file(tmp.path(), Path::new("my-sub"), None).unwrap();
+        let status = query_status(tmp.path(), false).unwrap();
+        assert_clean_submodule_status(&status);
+    }
+
+    #[test]
+    fn test_renamed_file_captures_old_path_and_reverts_cleanly() {
+        let (tmp, repo) = test_support::init_repo();
+        test_support::write_commit(&repo, tmp.path(), "orig.txt", "data", "init", &[]);
+        test_support::git_ok(tmp.path(), &["mv", "orig.txt", "moved.txt"], "git mv");
+
+        let status = query_status(tmp.path(), false).unwrap();
+        assert_eq!(status.files.len(), 1);
+        let entry = &status.files[0];
+        assert_eq!(entry.status, FileStatus::Renamed);
+        assert_eq!(entry.path, Path::new("moved.txt"));
+        assert_eq!(entry.old_path.as_deref(), Some(Path::new("orig.txt")));
+
+        crate::git::revert_file(tmp.path(), &entry.path, entry.old_path.as_deref()).unwrap();
+        let status = query_status(tmp.path(), false).unwrap();
+        assert!(!status.is_dirty);
+        assert!(status.files.is_empty());
     }
 }

@@ -9,7 +9,7 @@ use ratatui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::action::Action;
+use crate::action::{Action, RevertItem};
 use crate::components::Component;
 use crate::components::panel;
 use crate::components::selection;
@@ -35,7 +35,7 @@ enum MenuAction {
     SubmoduleUpdate,
     SubmoduleSync,
     SubmoduleUpdateLatest,
-    RevertFile(std::path::PathBuf),
+    RevertFile(RevertItem),
     CopyFilePath(std::path::PathBuf),
 }
 
@@ -58,7 +58,10 @@ impl MenuAction {
             Self::SubmoduleUpdate => Action::GitSubmoduleUpdate(id),
             Self::SubmoduleSync => Action::GitSubmoduleSync(id),
             Self::SubmoduleUpdateLatest => Action::GitSubmoduleUpdateLatest(id),
-            Self::RevertFile(path) => Action::RevertFile { id, path },
+            Self::RevertFile(item) => Action::RevertFiles {
+                id,
+                files: vec![item],
+            },
             Self::CopyFilePath(path) => Action::CopyFilePath(path),
         }
     }
@@ -254,26 +257,29 @@ impl ContextMenu {
         self.select_first_action();
     }
 
-    pub fn show_for_file(&mut self, repo_id: RepoId, path: std::path::PathBuf, col: u16, row: u16) {
+    pub fn show_for_file(&mut self, repo_id: RepoId, item: RevertItem, col: u16, row: u16) {
         self.visible = true;
         self.repo_id = Some(repo_id);
         self.position = (col, row);
 
-        let filename = path
+        let filename = item
+            .path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| path.to_string_lossy().to_string());
+            .unwrap_or_else(|| item.path.to_string_lossy().to_string());
+        let action_label = if item.is_untracked_or_added {
+            format!("Delete {filename}")
+        } else {
+            format!("Revert {filename}")
+        };
 
         let mut items = Vec::new();
         push_section(
             &mut items,
             "File",
             [
-                (
-                    format!("Revert {filename}"),
-                    MenuAction::RevertFile(path.clone()),
-                ),
-                ("Copy path".to_string(), MenuAction::CopyFilePath(path)),
+                (action_label, MenuAction::RevertFile(item.clone())),
+                ("Copy path".to_string(), MenuAction::CopyFilePath(item.path)),
             ],
         );
 
@@ -286,14 +292,17 @@ impl ContextMenu {
     }
 
     fn menu_rect(&self, terminal_area: Rect) -> Rect {
+        let max_width = terminal_area.width.max(1);
+        let max_height = terminal_area.height.max(1);
         let width = self
             .items
             .iter()
-            .map(|item| item.label.chars().count() as u16 + 2)
+            .map(|item| Span::raw(item.label.as_str()).width() as u16 + 4)
             .max()
             .unwrap_or(24)
-            .max(24);
-        let height = (self.items.len() as u16) + 2; // +2 for border
+            .max(24)
+            .min(max_width);
+        let height = ((self.items.len() as u16) + 2).min(max_height); // +2 for border
 
         let x = self
             .position

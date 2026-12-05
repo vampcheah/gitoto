@@ -123,6 +123,10 @@ pub(crate) struct App {
     /// When a worktree row is selected, stores context for diff/status routing
     /// and live-polling the worktree's changes.
     active_worktree: Option<ActiveWorktree>,
+    /// Channel to TUI event loop (used to rebuild filesystem watcher when repos change).
+    event_tx: Option<UnboundedSender<Event>>,
+    /// Active filesystem watcher kept alive for the current repo list.
+    watcher: Option<RepoWatcher>,
 }
 
 impl App {
@@ -141,7 +145,6 @@ impl App {
 
         let update_position = config.ui.update_position;
         let repo_name_format = config.ui.repo_name_format;
-        let ignore_dirty_subs = config.submodules.ignore_dirty;
         let poll_semaphore = Arc::new(tokio::sync::Semaphore::new(
             config.watch.max_concurrent_polls,
         ));
@@ -152,7 +155,7 @@ impl App {
         Self {
             config,
             should_quit: false,
-            repo_list: RepoList::new(repo_paths, ignore_dirty_subs, repo_name_format),
+            repo_list: RepoList::new(repo_paths, repo_name_format),
             file_list: FileList::new(),
             git_graph,
             confirm_dialog: ConfirmDialog::new(),
@@ -189,6 +192,33 @@ impl App {
             fast_mode,
             local_poll_tick: 0,
             active_worktree: None,
+            event_tx: None,
+            watcher: None,
+        }
+    }
+
+    pub(super) fn rebuild_watcher(&mut self) {
+        let Some(event_tx) = self.event_tx.clone() else {
+            return;
+        };
+        let repo_paths: Vec<_> = self
+            .repo_list
+            .repos
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        match RepoWatcher::new(
+            &repo_paths,
+            self.config.watch.debounce_ms,
+            event_tx,
+            &self.config.watch.watch_exclude_dirs,
+        ) {
+            Ok(watcher) => {
+                self.watcher = Some(watcher);
+            }
+            Err(e) => {
+                tracing::warn!("Failed to start filesystem watcher: {e}");
+            }
         }
     }
 
@@ -310,18 +340,8 @@ impl App {
         self.action_tx.send(Action::PollLocal)?;
 
         // Start filesystem watcher
-        let repo_paths: Vec<_> = self
-            .repo_list
-            .repos
-            .iter()
-            .map(|r| r.path.clone())
-            .collect();
-        let _watcher = RepoWatcher::new(
-            &repo_paths,
-            self.config.watch.debounce_ms,
-            tui.event_tx.clone(),
-            &self.config.watch.watch_exclude_dirs,
-        )?;
+        self.event_tx = Some(tui.event_tx.clone());
+        self.rebuild_watcher();
 
         // Check for updates in the background
         if self.config.ui.check_for_updates {
@@ -458,12 +478,12 @@ impl App {
                     }
                     Action::ShowFileContextMenu {
                         ref id,
-                        ref path,
+                        ref item,
                         row,
                         col,
                     } => {
                         self.context_menu
-                            .show_for_file(id.clone(), path.clone(), col, row);
+                            .show_for_file(id.clone(), item.clone(), col, row);
                     }
                     Action::HideContextMenu => {
                         self.context_menu.hide();
@@ -479,22 +499,43 @@ impl App {
                         if let Some(entry) = self.repo_list.resolve_entry(id) {
                             let path_str = entry.path.to_string_lossy().to_string();
                             copy_to_clipboard(&path_str);
+                            self.set_success_message("Copied path to clipboard");
                         }
                     }
                     Action::CopyFilePath(ref path) => {
                         copy_to_clipboard(&path.to_string_lossy());
+                        self.set_success_message("Copied file path to clipboard");
                     }
-                    Action::RevertFile { ref id, ref path } => {
+                    Action::RevertFiles { ref id, ref files } => {
                         self.context_menu.hide();
-                        let filename = path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.to_string_lossy().to_string());
+                        if files.is_empty() {
+                            continue;
+                        }
+                        let prompt = if files.len() == 1 {
+                            let item = &files[0];
+                            let filename = item
+                                .path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| item.path.to_string_lossy().to_string());
+                            if item.is_untracked_or_added {
+                                format!("Permanently delete {filename}?")
+                            } else {
+                                format!("Revert changes in {filename}?")
+                            }
+                        } else {
+                            let has_deletes = files.iter().any(|f| f.is_untracked_or_added);
+                            if has_deletes {
+                                format!("Revert/delete {} marked file(s)?", files.len())
+                            } else {
+                                format!("Revert {} marked file(s)?", files.len())
+                            }
+                        };
                         self.confirm_dialog.show(
-                            format!("Revert changes in {filename}?"),
-                            Action::RunRevertFile {
+                            prompt,
+                            Action::RunRevertFiles {
                                 id: id.clone(),
-                                path: path.clone(),
+                                files: files.clone(),
                             },
                         );
                     }
@@ -573,13 +614,16 @@ impl App {
                         }
                         if let Some(idx) = self.repo_list.resolve_index(&repo_id) {
                             let repo_name = self.repo_display_name(idx);
+                            let work_dir =
+                                self.target_working_dir(&repo_id, &self.repo_list.repos[idx].path);
                             let no_verify = self.config.commit.no_verify;
                             let marked = self.file_list.marked_paths_for(&repo_id);
                             self.commit_input.hide();
                             if marked.is_empty() {
-                                self.spawn_repo_operation(
+                                self.spawn_repo_operation_at_path(
                                     idx,
                                     &repo_id,
+                                    work_dir,
                                     format!("Committing {repo_name}..."),
                                     move |path| crate::git::commit_all(&path, &message, no_verify),
                                     move |_| format!("Committed {}", repo_name),
@@ -587,9 +631,10 @@ impl App {
                                 );
                             } else {
                                 let count = marked.len();
-                                self.spawn_repo_operation(
+                                self.spawn_repo_operation_at_path(
                                     idx,
                                     &repo_id,
+                                    work_dir,
                                     format!("Committing {count} file(s) in {repo_name}..."),
                                     move |path| {
                                         crate::git::commit_paths(

@@ -8,7 +8,7 @@ use ratatui::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::action::Action;
+use crate::action::{Action, RevertItem};
 use crate::components::Component;
 use crate::components::diff_view;
 use crate::components::file_status_view;
@@ -17,7 +17,7 @@ use crate::components::panel;
 use crate::components::scroll;
 use crate::components::selection;
 use crate::components::style::fg_style;
-use crate::git::status::FileEntry;
+use crate::git::status::{FileEntry, FileStatus};
 use crate::repo_id::RepoId;
 use std::path::PathBuf;
 
@@ -129,6 +129,36 @@ impl FileList {
         }
     }
 
+    fn entry_to_revert_item(file: &FileEntry) -> RevertItem {
+        RevertItem {
+            path: file.path.clone(),
+            old_path: file.old_path.clone(),
+            is_untracked_or_added: matches!(file.status, FileStatus::Untracked | FileStatus::Added),
+        }
+    }
+
+    fn try_revert_action(&self) -> Option<Action> {
+        let repo_id = self.repo_id.clone()?;
+        if !self.marked.is_empty() {
+            let mut files: Vec<RevertItem> = self
+                .files
+                .iter()
+                .filter(|f| self.marked.contains(&f.path))
+                .map(Self::entry_to_revert_item)
+                .collect();
+            if !files.is_empty() {
+                files.sort_by(|a, b| a.path.cmp(&b.path));
+                return Some(Action::RevertFiles { id: repo_id, files });
+            }
+        }
+        let idx = self.state.selected()?;
+        let file = self.files.get(idx)?;
+        Some(Action::RevertFiles {
+            id: repo_id,
+            files: vec![Self::entry_to_revert_item(file)],
+        })
+    }
+
     fn try_show_diff(&mut self) -> Option<Action> {
         let idx = self.state.selected()?;
         let repo_id = self.repo_id.clone()?;
@@ -210,6 +240,9 @@ impl Component for FileList {
                     self.diff_content = None;
                     scroll::reset(&mut self.diff_scroll);
                 }
+                KeyCode::Char('x') | KeyCode::Char('u') => {
+                    return Ok(self.try_revert_action());
+                }
                 _ if scroll::handle_vertical_key(&mut self.diff_scroll, key) => {}
                 _ => {}
             }
@@ -223,18 +256,7 @@ impl Component for FileList {
                 self.toggle_mark();
                 Ok(None)
             }
-            KeyCode::Char('x') | KeyCode::Char('u') => {
-                if let Some(idx) = self.state.selected()
-                    && let Some(file) = self.files.get(idx)
-                    && let Some(repo_id) = &self.repo_id
-                {
-                    return Ok(Some(Action::RevertFile {
-                        id: repo_id.clone(),
-                        path: file.path.clone(),
-                    }));
-                }
-                Ok(None)
-            }
+            KeyCode::Char('x') | KeyCode::Char('u') => Ok(self.try_revert_action()),
             _ => Ok(None),
         }
     }
@@ -283,7 +305,7 @@ impl Component for FileList {
                     {
                         return Ok(Some(Action::ShowFileContextMenu {
                             id: repo_id.clone(),
-                            path: file.path.clone(),
+                            item: Self::entry_to_revert_item(file),
                             row: mouse.row,
                             col: mouse.column,
                         }));

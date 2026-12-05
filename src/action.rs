@@ -2,6 +2,13 @@ use crate::git::graph::{DiffStat, GraphRow};
 use crate::git::status::RepoStatus;
 use crate::repo_id::RepoId;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RevertItem {
+    pub path: std::path::PathBuf,
+    pub old_path: Option<std::path::PathBuf>,
+    pub is_untracked_or_added: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
     Tick,
@@ -53,20 +60,20 @@ pub(crate) enum Action {
     },
     ShowFileContextMenu {
         id: RepoId,
-        path: std::path::PathBuf,
+        item: RevertItem,
         row: u16,
         col: u16,
     },
     HideContextMenu,
     CopyPath(RepoId),
     CopyFilePath(std::path::PathBuf),
-    RevertFile {
+    RevertFiles {
         id: RepoId,
-        path: std::path::PathBuf,
+        files: Vec<RevertItem>,
     },
-    RunRevertFile {
+    RunRevertFiles {
         id: RepoId,
-        path: std::path::PathBuf,
+        files: Vec<RevertItem>,
     },
     OpenGitHub(RepoId),
     StartCommit(RepoId),

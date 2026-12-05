@@ -181,6 +181,39 @@ pub(crate) fn render_commit_row(
     spans
 }
 
+fn char_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    Span::raw(&*ch.encode_utf8(&mut buf)).width()
+}
+
+fn take_prefix_width(s: &str, max_width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in s.chars() {
+        let w = char_width(ch);
+        if used + w > max_width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out
+}
+
+fn skip_prefix_width(s: &str, skip_cols: usize) -> String {
+    let mut skipped = 0;
+    let mut chars = s.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if skipped >= skip_cols {
+            break;
+        }
+        let w = char_width(ch);
+        chars.next();
+        skipped += w;
+    }
+    chars.collect()
+}
+
 /// Truncate a span list so its total display width fits within `max_width`.
 /// Appends `..` at the cut point when truncation occurs.
 pub(crate) fn truncate_line(spans: &mut Vec<Span<'static>>, max_width: usize) {
@@ -189,7 +222,7 @@ pub(crate) fn truncate_line(spans: &mut Vec<Span<'static>>, max_width: usize) {
         return;
     }
 
-    let total: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    let total: usize = spans.iter().map(Span::width).sum();
     if total <= max_width {
         return;
     }
@@ -199,7 +232,7 @@ pub(crate) fn truncate_line(spans: &mut Vec<Span<'static>>, max_width: usize) {
     let mut remaining = 0;
 
     for (i, span) in spans.iter().enumerate() {
-        let w = span.content.chars().count();
+        let w = span.width();
         if used + w > max_width {
             cut_idx = i;
             remaining = max_width - used;
@@ -212,7 +245,7 @@ pub(crate) fn truncate_line(spans: &mut Vec<Span<'static>>, max_width: usize) {
 
     if let Some(last) = spans.last_mut() {
         if remaining > 2 {
-            let content: String = last.content.chars().take(remaining - 2).collect();
+            let content = take_prefix_width(last.content.as_ref(), remaining - 2);
             *last = Span::styled(format!("{}..", content), last.style);
         } else if remaining >= 1 {
             let dots: String = ".".repeat(remaining);
@@ -221,32 +254,31 @@ pub(crate) fn truncate_line(spans: &mut Vec<Span<'static>>, max_width: usize) {
             // No room in this span — back up one
             spans.pop();
             if let Some(prev) = spans.last_mut() {
-                let content = prev.content.to_string();
-                let n = content.chars().count();
-                if n >= 2 {
-                    let truncated: String = content.chars().take(n - 2).collect();
+                let prev_width = prev.width();
+                if prev_width >= 2 {
+                    let truncated = take_prefix_width(prev.content.as_ref(), prev_width - 2);
                     *prev = Span::styled(format!("{}..", truncated), prev.style);
                 } else {
-                    *prev = Span::styled(".".repeat(n), prev.style);
+                    *prev = Span::styled(".".repeat(prev_width), prev.style);
                 }
             }
         }
     }
 }
 
-/// Apply horizontal scroll: skip `offset` characters from the left, then truncate to `max_width`.
+/// Apply horizontal scroll: skip `offset` display columns from the left, then truncate to `max_width`.
 pub(crate) fn h_scroll_line(spans: &mut Vec<Span<'static>>, offset: usize, max_width: usize) {
     if offset == 0 {
         truncate_line(spans, max_width);
         return;
     }
 
-    // Phase 1: skip `offset` characters from the left
+    // Phase 1: skip `offset` display columns from the left
     let mut to_skip = offset;
     let mut first_kept = 0;
 
     for (i, span) in spans.iter().enumerate() {
-        let w = span.content.chars().count();
+        let w = span.width();
         if to_skip >= w {
             to_skip -= w;
             first_kept = i + 1;
@@ -264,7 +296,7 @@ pub(crate) fn h_scroll_line(spans: &mut Vec<Span<'static>>, offset: usize, max_w
     if to_skip > 0
         && let Some(first) = spans.first_mut()
     {
-        let remaining: String = first.content.chars().skip(to_skip).collect();
+        let remaining = skip_prefix_width(first.content.as_ref(), to_skip);
         *first = Span::styled(remaining, first.style);
     }
 
@@ -565,5 +597,22 @@ mod tests {
         let mut spans = vec![Span::raw("abc")];
         h_scroll_line(&mut spans, 10, 20);
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn test_truncate_line_cjk_wide_chars() {
+        let mut spans = vec![Span::raw("中文测试hello")];
+        truncate_line(&mut spans, 6);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "中文..");
+        assert!(Span::raw(text.as_str()).width() <= 6);
+    }
+
+    #[test]
+    fn test_h_scroll_cjk_wide_chars() {
+        let mut spans = vec![Span::raw("中文abc")];
+        h_scroll_line(&mut spans, 2, 10);
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "文abc");
     }
 }

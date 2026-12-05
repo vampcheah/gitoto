@@ -15,11 +15,11 @@ pub(crate) fn discover_repos(config: &Config) -> Vec<PathBuf> {
         }
     }
 
-    for root in &config.root_dirs {
+    for root in config.effective_root_dirs() {
         if !root.exists() {
             continue;
         }
-        for entry in WalkDir::new(root)
+        for entry in WalkDir::new(&root)
             .max_depth(config.scan_depth)
             .follow_links(false)
             .into_iter()
@@ -58,10 +58,25 @@ fn is_excluded_repo(repo_path: &Path, excluded_repos: &[String]) -> bool {
         .file_name()
         .map(|name| name.to_string_lossy())
         .unwrap_or_default();
-    let path_str = repo_path.to_string_lossy();
     excluded_repos.iter().any(|pattern| {
+        let trimmed = pattern.trim().trim_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            return false;
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') {
+            let pat_path = Path::new(pattern.trim());
+            return repo_path == pat_path
+                || repo_path.ends_with(trimmed)
+                || repo_path
+                    .canonicalize()
+                    .ok()
+                    .zip(pat_path.canonicalize().ok())
+                    .is_some_and(|(a, b)| a == b);
+        }
         crate::watcher::is_pattern_match(pattern, &repo_name)
-            || path_str.contains(pattern.trim_matches(['/', '\\']))
+            || repo_path.components().any(|c| {
+                crate::watcher::is_pattern_match(pattern, &c.as_os_str().to_string_lossy())
+            })
     })
 }
 
@@ -241,5 +256,45 @@ mod tests {
         let repos = discover_repos(&config);
         assert_eq!(repos.len(), 1);
         assert!(repos[0].ends_with("my-app"));
+    }
+
+    #[test]
+    fn test_excluded_repos_no_false_substring_match() {
+        let tmp = TempDir::new().unwrap();
+        make_repo(tmp.path(), "api");
+        make_repo(tmp.path(), "rapid-tool");
+
+        let config = Config {
+            root_dirs: vec![tmp.path().to_path_buf()],
+            excluded_repos: vec!["api".into(), "".into()],
+            scan_depth: 2,
+            ..Config::default()
+        };
+
+        let repos = discover_repos(&config);
+        assert_eq!(repos.len(), 1);
+        assert!(repos[0].ends_with("rapid-tool"));
+    }
+
+    #[test]
+    fn test_excluded_repos_exact_path_only_excludes_matching_repo() {
+        let tmp = TempDir::new().unwrap();
+        let work = tmp.path().join("work");
+        let personal = tmp.path().join("personal");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&personal).unwrap();
+        let work_app = make_repo(&work, "app");
+        make_repo(&personal, "app");
+
+        let config = Config {
+            root_dirs: vec![tmp.path().to_path_buf()],
+            excluded_repos: vec![work_app.to_string_lossy().to_string()],
+            scan_depth: 3,
+            ..Config::default()
+        };
+
+        let repos = discover_repos(&config);
+        assert_eq!(repos.len(), 1);
+        assert!(repos[0].starts_with(personal.canonicalize().unwrap()));
     }
 }

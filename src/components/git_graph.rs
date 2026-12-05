@@ -200,6 +200,9 @@ impl GitGraph {
         self.loading = false;
         self.recompute_segments();
         self.recompute_collapsed_rows();
+        if !self.search.input.is_empty() {
+            self.update_search_matches();
+        }
         let row_count = self.display_rows().len();
         selection::preserve_or_first(&mut self.state, prev_selected, row_count);
     }
@@ -366,6 +369,9 @@ impl GitGraph {
         if let Some(key) = collapsed_key {
             self.collapsed_branches.remove(key.as_str());
             self.recompute_collapsed_rows();
+            if !self.search.input.is_empty() {
+                self.update_search_matches();
+            }
             return;
         }
 
@@ -379,6 +385,9 @@ impl GitGraph {
         let seg = &self.segments[*seg_idx];
         self.collapsed_branches.insert(seg.id.clone());
         self.recompute_collapsed_rows();
+        if !self.search.input.is_empty() {
+            self.update_search_matches();
+        }
     }
 
     /// Expand all collapsed branches.
@@ -388,6 +397,9 @@ impl GitGraph {
         }
         self.collapsed_branches.clear();
         self.recompute_collapsed_rows();
+        if !self.search.input.is_empty() {
+            self.update_search_matches();
+        }
     }
 
     fn reload_graph(&mut self) {

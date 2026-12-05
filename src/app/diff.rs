@@ -248,6 +248,11 @@ fn file_diff_body(path: &Path, file_path: &Path) -> String {
 }
 
 fn new_file_diff_body(path: &Path, file_path: &Path) -> String {
-    crate::git::git_stdout_with_path(path, &["diff", "--no-index", "--", "/dev/null"], file_path)
+    #[cfg(windows)]
+    let null_dev = "NUL";
+    #[cfg(not(windows))]
+    let null_dev = "/dev/null";
+
+    crate::git::git_stdout_with_path(path, &["diff", "--no-index", "--", null_dev], file_path)
         .unwrap_or_default()
 }

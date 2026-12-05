@@ -72,16 +72,53 @@ impl App {
         F: FnOnce(PathBuf) -> Result<String> + Send + 'static,
         M: FnOnce(String) -> String + Send + 'static,
     {
-        let entry = &mut self.repo_list.repos[idx];
-        entry.git_op = true;
-        let path = entry.path.clone();
-        self.set_success_message(progress.into());
-        self.spawn_git_operation(
-            id.clone(),
-            move || operation(path),
+        let path = self.repo_list.repos[idx].path.clone();
+        self.spawn_repo_operation_at_path(
+            idx,
+            id,
+            path,
+            progress,
+            operation,
             success_message,
             error_context,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_repo_operation_at_path<F, M>(
+        &mut self,
+        idx: usize,
+        id: &RepoId,
+        target_path: PathBuf,
+        progress: impl Into<String>,
+        operation: F,
+        success_message: M,
+        error_context: Option<&'static str>,
+    ) where
+        F: FnOnce(PathBuf) -> Result<String> + Send + 'static,
+        M: FnOnce(String) -> String + Send + 'static,
+    {
+        let entry = &mut self.repo_list.repos[idx];
+        if entry.git_op {
+            self.set_error_message("Another git operation is already in progress for this repo");
+            return;
+        }
+        entry.git_op = true;
+        self.set_success_message(progress.into());
+        self.spawn_git_operation(
+            id.clone(),
+            move || operation(target_path),
+            success_message,
+            error_context,
+        );
+    }
+
+    pub(super) fn target_working_dir(&self, id: &RepoId, fallback: &std::path::Path) -> PathBuf {
+        self.active_worktree
+            .as_ref()
+            .filter(|aw| aw.repo_id == *id)
+            .map(|aw| aw.path.clone())
+            .unwrap_or_else(|| fallback.to_path_buf())
     }
 
     pub(super) fn handle_git_action(&mut self, action: &Action) -> Result<bool> {
@@ -180,43 +217,49 @@ impl App {
             }
             Action::GitPull(id)
             | Action::RunGitPullRebase(id)
-            | Action::RunGitPullSubmodules(id)
-            | Action::RunRemoveOriginRemote(id) => {
+            | Action::RunGitPullSubmodules(id) => {
                 if let Some(idx) = self.repo_list.resolve_index(id) {
-                    let branch = self.branch_action_state(idx).branch;
                     let display_name = self.action_repo_name(idx);
-                    let (mut git_args, progress, success, should_add_origin_branch) = match action {
-                        Action::GitPull(_) => (
-                            git_args(&["pull"]),
-                            format!("Pulling {display_name}..."),
-                            format!("Pulled {display_name}"),
-                            true,
-                        ),
-                        Action::RunGitPullRebase(_) => (
-                            git_args(&["pull", "--rebase"]),
-                            format!("Rebasing {display_name}..."),
-                            format!("Rebased {display_name}"),
-                            true,
-                        ),
-                        Action::RunGitPullSubmodules(_) => (
-                            git_args(&["pull", "--recurse-submodules"]),
-                            format!("Pulling submodules for {display_name}..."),
-                            format!("Pulled submodules for {display_name}"),
-                            true,
-                        ),
-                        Action::RunRemoveOriginRemote(_) => (
-                            git_args(&["remote", "remove", "origin"]),
-                            format!("Removing origin from {display_name}..."),
-                            format!("Removed origin from {display_name}"),
-                            false,
-                        ),
-                        _ => return Ok(false),
-                    };
-                    if should_add_origin_branch && !branch.is_empty() && branch != "(no branch)" {
-                        git_args.push("origin".into());
-                        git_args.push(branch);
-                    }
-                    self.spawn_git_args_operation(idx, id, git_args, progress, success);
+                    let (extra_args, progress, success): (&'static [&'static str], String, String) =
+                        match action {
+                            Action::GitPull(_) => (
+                                &[],
+                                format!("Pulling {display_name}..."),
+                                format!("Pulled {display_name}"),
+                            ),
+                            Action::RunGitPullRebase(_) => (
+                                &["--rebase"],
+                                format!("Rebasing {display_name}..."),
+                                format!("Rebased {display_name}"),
+                            ),
+                            Action::RunGitPullSubmodules(_) => (
+                                &["--recurse-submodules"],
+                                format!("Pulling submodules for {display_name}..."),
+                                format!("Pulled submodules for {display_name}"),
+                            ),
+                            _ => return Ok(false),
+                        };
+                    self.spawn_repo_operation(
+                        idx,
+                        id,
+                        progress,
+                        move |path| crate::git::pull(&path, extra_args),
+                        move |_| success,
+                        None,
+                    );
+                }
+                Ok(true)
+            }
+            Action::RunRemoveOriginRemote(id) => {
+                if let Some(idx) = self.repo_list.resolve_index(id) {
+                    let display_name = self.action_repo_name(idx);
+                    self.spawn_git_args_operation(
+                        idx,
+                        id,
+                        git_args(&["remote", "remove", "origin"]),
+                        format!("Removing origin from {display_name}..."),
+                        format!("Removed origin from {display_name}"),
+                    );
                 }
                 Ok(true)
             }
@@ -255,20 +298,30 @@ impl App {
                 }
                 Ok(true)
             }
-            Action::RunRevertFile { id, path } => {
+            Action::RunRevertFiles { id, files } => {
                 if let Some(idx) = self.repo_list.resolve_index(id) {
                     let display_name = self.action_repo_name(idx);
-                    let filename = path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
-                    let target_path = path.clone();
-                    self.spawn_repo_operation(
+                    let work_dir = self.target_working_dir(id, &self.repo_list.repos[idx].path);
+                    let progress = if files.len() == 1 {
+                        let filename = files[0]
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy();
+                        format!("Reverting {filename} in {display_name}...")
+                    } else {
+                        format!("Reverting {} file(s) in {display_name}...", files.len())
+                    };
+                    let targets: Vec<(PathBuf, Option<PathBuf>)> = files
+                        .iter()
+                        .map(|f| (f.path.clone(), f.old_path.clone()))
+                        .collect();
+                    self.spawn_repo_operation_at_path(
                         idx,
                         id,
-                        format!("Reverting {filename} in {display_name}..."),
-                        move |repo_path| crate::git::revert_file(&repo_path, &target_path),
+                        work_dir,
+                        progress,
+                        move |repo_path| crate::git::revert_files(&repo_path, &targets),
                         move |msg| msg,
                         Some("Revert file failed"),
                     );

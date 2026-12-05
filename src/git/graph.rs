@@ -6,6 +6,7 @@ use std::time::Instant;
 use crate::config::BranchFilter;
 
 const MAX_COMMITS: usize = 200;
+const MAX_PUSHED_SCAN: usize = 2000;
 const PALETTE_SIZE: usize = 6;
 
 #[derive(Clone, Debug)]
@@ -305,7 +306,7 @@ fn collect_pushed_oids(repo: &Repository) -> HashSet<Oid> {
         return pushed;
     }
 
-    for oid in revwalk.take(MAX_COMMITS).flatten() {
+    for oid in revwalk.take(MAX_PUSHED_SCAN).flatten() {
         pushed.insert(oid);
     }
 

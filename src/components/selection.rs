@@ -105,9 +105,25 @@ pub(crate) fn clicked_list_index(
     len: usize,
 ) -> Option<usize> {
     let content_y = area.y + 1;
-    if column < area.x || column >= area.x + area.width || row < content_y {
+    let content_bottom = area.y + area.height.saturating_sub(1);
+    if column < area.x || column >= area.x + area.width || row < content_y || row >= content_bottom
+    {
         return None;
     }
     let idx = (row - content_y) as usize + offset;
     (idx < len).then_some(idx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_clicked_list_index_rejects_top_and_bottom_borders() {
+        let area = Rect::new(0, 10, 40, 5); // content rows: 11, 12, 13; borders: 10, 14
+        assert_eq!(clicked_list_index(area, 5, 10, 0, 10), None);
+        assert_eq!(clicked_list_index(area, 5, 11, 0, 10), Some(0));
+        assert_eq!(clicked_list_index(area, 5, 13, 0, 10), Some(2));
+        assert_eq!(clicked_list_index(area, 5, 14, 0, 10), None);
+    }
 }

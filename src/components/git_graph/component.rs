@@ -26,7 +26,7 @@ impl Component for GitGraph {
         if let Some(ref mut detail) = self.commit_detail {
             if detail.diff_content.is_some() {
                 match key.code {
-                    KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('h') | KeyCode::Left => {
                         detail.diff_content = None;
                         scroll::reset(&mut detail.diff_scroll);
                     }
@@ -37,7 +37,7 @@ impl Component for GitGraph {
             }
 
             match key.code {
-                KeyCode::Esc => {
+                KeyCode::Esc | KeyCode::Char('q') => {
                     self.commit_detail = None;
                     if std::mem::take(&mut self.needs_reload) {
                         self.reload_graph();

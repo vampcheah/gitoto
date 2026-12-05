@@ -109,11 +109,7 @@ pub(crate) struct RepoList {
 }
 
 impl RepoList {
-    pub fn new(
-        repo_paths: Vec<PathBuf>,
-        _ignore_dirty_subs: bool,
-        repo_name_format: RepoNameFormat,
-    ) -> Self {
+    pub fn new(repo_paths: Vec<PathBuf>, repo_name_format: RepoNameFormat) -> Self {
         let repos: Vec<RepoEntry> = repo_paths
             .into_iter()
             .map(|path| {
@@ -617,7 +613,6 @@ mod tests {
                 PathBuf::from("/home/me/work/app"),
                 PathBuf::from("/home/me/archive/app"),
             ],
-            false,
             RepoNameFormat::FolderGithub,
         );
 
@@ -635,7 +630,6 @@ mod tests {
                 PathBuf::from("/home/me/work/app"),
                 PathBuf::from("/home/me/archive/app"),
             ],
-            false,
             RepoNameFormat::FolderGithub,
         );
 

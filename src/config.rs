@@ -31,6 +31,9 @@ pub(crate) struct Config {
     pub status: StatusConfig,
     #[serde(default)]
     pub performance: PerformanceConfig,
+    /// Runtime-only scan root override from CLI (`--root` or cwd); never persisted to config.toml.
+    #[serde(skip)]
+    pub runtime_root_override: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -305,6 +308,7 @@ impl Default for Config {
             commit: CommitConfig::default(),
             status: StatusConfig::default(),
             performance: PerformanceConfig::default(),
+            runtime_root_override: None,
         }
     }
 }
@@ -344,6 +348,10 @@ impl Config {
         let contents = toml::to_string_pretty(self)?;
         let tmp_path = config_path.with_extension("toml.tmp");
         std::fs::write(&tmp_path, contents)?;
+        #[cfg(windows)]
+        if config_path.exists() {
+            let _ = std::fs::remove_file(config_path);
+        }
         std::fs::rename(&tmp_path, config_path)?;
         Ok(())
     }
@@ -355,7 +363,14 @@ impl Config {
     }
 
     pub fn override_root(&mut self, root: PathBuf) {
-        self.root_dirs = vec![root];
+        self.runtime_root_override = Some(root);
+    }
+
+    pub fn effective_root_dirs(&self) -> Vec<PathBuf> {
+        match &self.runtime_root_override {
+            Some(root) => vec![root.clone()],
+            None => self.root_dirs.clone(),
+        }
     }
 
     fn expand_tildes(&mut self) {
@@ -407,8 +422,15 @@ mod tests {
     #[test]
     fn test_cli_root_overrides_config() {
         let mut config = Config::default();
+        let original_roots = config.root_dirs.clone();
         config.override_root(PathBuf::from("/tmp/my-repos"));
-        assert_eq!(config.root_dirs, vec![PathBuf::from("/tmp/my-repos")]);
+        assert_eq!(
+            config.effective_root_dirs(),
+            vec![PathBuf::from("/tmp/my-repos")]
+        );
+        // Persisted root_dirs must remain untouched when saving config.
+        assert_eq!(config.root_dirs, original_roots);
+        assert_eq!(roundtrip(&config).root_dirs, original_roots);
     }
 
     #[test]

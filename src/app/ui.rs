@@ -61,7 +61,7 @@ const HELP_PAGES: &[(&str, &[HelpRow])] = &[
             HelpRow::Item("Esc / Left", "Close diff view"),
             HelpRow::Item("Space", "Mark/unmark file for partial commit"),
             HelpRow::Item("c", "Commit selected repo (marked files only, or all)"),
-            HelpRow::Item("x / u", "Revert changes in selected file"),
+            HelpRow::Item("x / u", "Revert selected or marked file(s)"),
             HelpRow::Item("p", "Push selected repo"),
             HelpRow::Item("P", "Publish selected branch"),
             HelpRow::Item("Right click", "Open file context menu"),
@@ -90,8 +90,8 @@ const HELP_PAGES: &[(&str, &[HelpRow])] = &[
             HelpRow::Item("↑ / ↓", "Commits ahead / behind upstream"),
             HelpRow::Item("[n]", "Changed file count"),
             HelpRow::Item("~", "Git operation in progress"),
-            HelpRow::Item("Red dot", "Commit is not on a GitHub remote"),
-            HelpRow::Item("Green dot", "Commit is on a GitHub remote"),
+            HelpRow::Item("Red dot", "Commit is not on any remote branch"),
+            HelpRow::Item("Green dot", "Commit is pushed to a remote branch"),
             HelpRow::Item("Private repo", "Context menu creates GitHub private repo"),
             HelpRow::Item("Public repo", "Context menu creates GitHub public repo"),
             HelpRow::Note("GitHub repo creation requires gh auth login."),
@@ -230,7 +230,7 @@ impl App {
         version: &str,
     ) {
         let text = format!(" \u{2191} v{version} \u{00b7} cargo install gitoto ");
-        let width = text.len() as u16 + 2;
+        let width = Span::raw(text.as_str()).width() as u16 + 2;
         let height = 3;
 
         if area.width < width || area.height < height {

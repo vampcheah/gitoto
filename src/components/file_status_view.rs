@@ -47,10 +47,11 @@ pub(crate) fn worktree_file_item(entry: &FileEntry, marked: bool) -> ListItem<'s
     } else {
         Color::White
     };
-    spans.push(fg_span(
-        entry.path.to_string_lossy().to_string(),
-        path_color,
-    ));
+    let path_label = match &entry.old_path {
+        Some(old) => format!("{} -> {}", old.display(), entry.path.display()),
+        None => entry.path.to_string_lossy().to_string(),
+    };
+    spans.push(fg_span(path_label, path_color));
     ListItem::new(Line::from(spans))
 }
 

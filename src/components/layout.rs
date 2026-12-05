@@ -16,10 +16,14 @@ pub(crate) fn modal_rect(
     max_height: u16,
     min_height: u16,
 ) -> Rect {
-    let width = max_width.min(area.width.saturating_sub(4)).max(min_width);
+    let width = max_width
+        .min(area.width.saturating_sub(4))
+        .max(min_width)
+        .min(area.width);
     let height = max_height
         .min(area.height.saturating_sub(2))
-        .max(min_height);
+        .max(min_height)
+        .min(area.height);
     centered_rect(area, width, height)
 }
 
